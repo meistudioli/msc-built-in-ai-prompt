@@ -24,7 +24,7 @@ ${_wccss}
   display: var(--display);
 }
 
-:host(:not([data-status=unsupported],[data-status=available],[data-status=unavailable])) {
+:host([data-status]:not([data-status=unsupported],[data-status=available],[data-status=unavailable])) {
   --display: block;
 }
 
@@ -43,12 +43,13 @@ export class MscBuiltInAiPrompt extends HTMLElement {
   #data;
   #nodes;
   #config;
+  #resolveReady;
 
   constructor(config) {
     super();
 
     // template
-    this.attachShadow({ mode: 'open', delegatesFocus: true });
+    this.attachShadow({ mode: 'open' });
     this.shadowRoot.appendChild(template.content.cloneNode(true));
 
     // data
@@ -72,13 +73,26 @@ export class MscBuiltInAiPrompt extends HTMLElement {
     // evts
     this._onClick = this._onClick.bind(this);
     this._onContextoverflow = this._onContextoverflow.bind(this);
+
+    this.ready = new Promise((resolve) => {
+      this.#resolveReady = resolve;
+    });
   }
 
   async connectedCallback() {
-   const { config, error } = await _wcl.getWCConfig(this);
+    this.#data.controller.abort?.();
+    this.#data.controller = new AbortController();
+    const { signal } = this.#data.controller;
+
+    const { config, error } = await _wcl.getWCConfig(this);
+
+    if (signal.aborted) {
+      return;
+    }
 
     if (error) {
       console.warn(`${_wcl.classToTagName(this.constructor.name)}: ${error}`);
+      this.#resolveReady?.(undefined);
       this.remove();
       return;
     } else {
@@ -92,20 +106,25 @@ export class MscBuiltInAiPrompt extends HTMLElement {
     Object.keys(defaults).forEach((key) => this.#upgradeProperty(key));
 
     // evts
-    this.#data.controller = new AbortController();
-    const signal = this.#data.controller.signal;
     this.#nodes.slot.addEventListener('click', this._onClick, { signal });
   
     // init
     await this.#statusCheck();
+    if (signal.aborted) {
+      return;
+    }
+    this.#resolveReady?.(this.status);
+
     if (this.status === 'available') {
       this.#fireEvent(customEvents.ready);
     }
   }
 
   disconnectedCallback() {
+    this.#resolveReady?.(undefined);
     this.#data.controller?.abort?.();
     this.#data.controllerForSession?.abort?.();
+    this.destroy();
   }
 
   static get observedAttributes() {
@@ -143,11 +162,11 @@ export class MscBuiltInAiPrompt extends HTMLElement {
   }
 
   async #statusCheck() {
-    this.#config.status = !supported
+    const status = !supported
       ? 'unsupported'
       : await window.LanguageModel.availability();
 
-    this.dataset.status = this.#config.status;
+    this.#setStatus(status);
   }
 
   get status() {
@@ -172,16 +191,25 @@ export class MscBuiltInAiPrompt extends HTMLElement {
     ));
   }
 
+  #setStatus(status) {
+    this.#config.status = status;
+    this.dataset.status = status;
+  }
+
   async #progress(evt) {
     const { loaded, total = 1 } = evt;
     const progress = Math.floor((loaded / total) * 100);
 
     if (progress === 100) {
+      if (this.status === 'available') {
+        return;
+      }
+
       this.toggleAttribute('data-progress', false);
       await this.#statusCheck();
       this.#fireEvent(customEvents.ready);
     } else {
-      this.dataset.status = 'downloading';
+      this.#setStatus('downloading');
       this.dataset.progress = progress;
       this.#fireEvent(customEvents.progress, { progress });
     }
@@ -206,6 +234,7 @@ export class MscBuiltInAiPrompt extends HTMLElement {
   destroy() {
     this.#data.controllerForSession?.abort?.();
     this.#data.session?.destroy?.();
+    this.#data.session = null;
   }
 
   async params() {
